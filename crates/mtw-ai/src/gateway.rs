@@ -77,6 +77,14 @@ pub struct GatewayRequest {
     pub params: Map<String, Value>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Mark the system prompt for the provider's prompt cache. Only the
+    /// Anthropic wire takes a mark (`cache_control` on the system block);
+    /// OpenAI caches long prefixes on its own and ignores it. A caller that
+    /// sends the same long system prompt again within a few minutes pays a
+    /// tenth of the input price for it; a prompt too short to cache is sent
+    /// as is by the provider, at no extra cost.
+    #[serde(default)]
+    pub cache_system: bool,
 }
 
 /// Token counts, as far as the provider reported them.
@@ -230,6 +238,12 @@ pub fn build_body(req: &GatewayRequest) -> Value {
                 serde_json::json!([{ "role": "user", "content": user }]),
             );
             match system {
+                Some(s) if req.cache_system => {
+                    body.insert(
+                        "system".into(),
+                        serde_json::json!([{ "type": "text", "text": s, "cache_control": { "type": "ephemeral" } }]),
+                    );
+                }
                 Some(s) => {
                     body.insert("system".into(), Value::String(s.to_string()));
                 }
@@ -434,6 +448,7 @@ mod tests {
             image: None,
             params: Map::new(),
             timeout_ms: Some(5_000),
+            cache_system: false,
         }
     }
 
@@ -519,6 +534,42 @@ mod tests {
         assert_eq!(body["max_tokens"], 100);
         assert_eq!(body["messages"][0]["content"][0]["source"]["data"], "AAAA");
         assert_eq!(body["messages"][0]["content"][1]["text"], "hi");
+    }
+
+    #[test]
+    fn cache_system_marks_the_anthropic_system_block_only() {
+        let mut req = request(
+            Wire::Anthropic,
+            "https://api.anthropic.com/v1/messages".into(),
+        );
+        assert_eq!(build_body(&req)["system"], "be brief");
+        req.cache_system = true;
+        assert_eq!(
+            build_body(&req)["system"],
+            serde_json::json!([{ "type": "text", "text": "be brief", "cache_control": { "type": "ephemeral" } }])
+        );
+        // No system, nothing to mark.
+        req.system = None;
+        assert!(build_body(&req).get("system").is_none());
+        // OpenAI caches on its own: the system message stays a plain string.
+        let mut oai = request(
+            Wire::Openai,
+            "https://api.openai.com/v1/chat/completions".into(),
+        );
+        oai.cache_system = true;
+        assert_eq!(
+            build_body(&oai)["messages"][0],
+            serde_json::json!({"role":"system","content":"be brief"})
+        );
+    }
+
+    #[test]
+    fn a_request_without_cache_system_still_parses() {
+        let req: GatewayRequest = serde_json::from_value(serde_json::json!({
+            "wire": "anthropic", "url": "https://x/v1/messages", "model": "m", "user": "u"
+        }))
+        .unwrap();
+        assert!(!req.cache_system);
     }
 
     #[tokio::test]
