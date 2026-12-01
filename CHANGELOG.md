@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `llm.complete` takes `cache_system: true` to mark the system prompt for
+  the provider's prompt cache: on the Anthropic wire the system goes out as
+  a block with `cache_control: {type: "ephemeral"}`, so the same long system
+  sent again within 5 minutes is read back at a tenth of the input price.
+  OpenAI-compatible endpoints cache on their own and ignore it. Callers that
+  leave it out get the request they got before.
+
 ### Fixed
 
 - The Docker image builds again from a clean checkout. The builder was still
