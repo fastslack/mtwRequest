@@ -9,6 +9,7 @@
 //!   MTW_HOST=0.0.0.0 MTW_PORT=9090 mtw-server  # env overrides
 
 mod access;
+mod requests;
 mod rust_services;
 mod whatsapp;
 
@@ -21,8 +22,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-
-use tokio::sync::Semaphore;
 
 use mtw_core::MtwConfig;
 use mtw_protocol::{MsgType, MtwMessage, Payload, TransportEvent};
@@ -112,12 +111,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await
             {
-                Ok(br) => {
-                    tracing::info!("bridge connected");
-                    Some(Arc::from(br))
-                }
+                Ok(br) => Some(Arc::from(br)),
                 Err(e) => {
-                    tracing::warn!("bridge not available (will work without it): {}", e);
+                    tracing::warn!("bridge not configured (will work without it): {}", e);
                     None
                 }
             }
@@ -126,8 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     // ── WebSocket Transport ─────────────────────────────────
-    let mut transport =
-        WebSocketTransport::new(ws_path, ping_interval).with_auth(broker_auth_from_env()?);
+    let mut transport = WebSocketTransport::new(ws_path, ping_interval)
+        .with_max_connections(config.server.max_connections)
+        .with_max_message_size(config.transport.websocket.max_message_bytes()?)
+        .with_auth(broker_auth_from_env()?);
     let mut event_rx = transport
         .take_event_receiver()
         .expect("event receiver already taken");
@@ -210,9 +208,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Main event loop ─────────────────────────────────────
     // Requests (store reads, kernel tool calls over the bridge) run in their
-    // own tasks so a slow one does not hold up every other connection; the
-    // semaphore caps how many run at once.
-    let request_slots = Arc::new(Semaphore::new(max_inflight_requests()));
+    // own tasks so a slow one does not hold up every other connection;
+    // `requests` caps how many run at once.
+    let mut request_slots = requests::RequestSlots::from_env();
     let stdin_eof = stdin_shutdown();
     tokio::pin!(stdin_eof);
     loop {
@@ -225,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &store,
                     &bridge,
                     &whatsapp_integration,
-                    &request_slots,
+                    &mut request_slots,
                 )
                 .await;
             }
@@ -373,19 +371,6 @@ fn load_config() -> Result<(MtwConfig, Option<String>), Box<dyn std::error::Erro
 }
 
 /// Handle a single transport event
-/// Default cap on requests running at once; `MTW_MAX_INFLIGHT_REQUESTS`
-/// overrides it. When every slot is taken the event loop waits for one,
-/// which pushes back on clients instead of queueing without bound.
-const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 256;
-
-fn max_inflight_requests() -> usize {
-    std::env::var("MTW_MAX_INFLIGHT_REQUESTS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MAX_INFLIGHT_REQUESTS)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
     event: TransportEvent,
@@ -394,7 +379,7 @@ async fn handle_event(
     store: &Option<Arc<dyn MtwStore>>,
     bridge: &Option<Arc<dyn mtw_bridge::MtwBridge>>,
     whatsapp: &Option<whatsapp::WhatsAppIntegration>,
-    request_slots: &Arc<Semaphore>,
+    request_slots: &mut requests::RequestSlots,
 ) {
     match event {
         TransportEvent::Connected(ref conn_id, ref meta) => {
@@ -410,6 +395,7 @@ async fn handle_event(
             tracing::info!(conn_id = %conn_id, reason = ?reason, "client disconnected");
             router.channels().remove_connection(conn_id);
             access::forget(conn_id);
+            request_slots.leave(conn_id);
         }
 
         TransportEvent::Message(conn_id, msg) => {
@@ -431,7 +417,13 @@ async fn handle_event(
             // their order does not matter. Everything else (subscribe,
             // publish, ping…) is quick and stays in order on the loop.
             if matches!(msg.msg_type, MsgType::Request) {
-                let Ok(permit) = request_slots.clone().acquire_owned().await else {
+                let Some(ticket) = request_slots.enter(&conn_id) else {
+                    let _ = transport
+                        .send(
+                            &conn_id,
+                            MtwMessage::error(429, "too many requests waiting").with_ref(&msg_id),
+                        )
+                        .await;
                     return;
                 };
                 let transport = transport.clone();
@@ -440,7 +432,9 @@ async fn handle_event(
                 let bridge = bridge.clone();
                 let whatsapp = whatsapp.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let Some(_running) = ticket.turn().await else {
+                        return;
+                    };
                     dispatch_message(
                         &conn_id, &msg, &transport, &router, &store, &bridge, &whatsapp,
                     )

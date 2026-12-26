@@ -204,6 +204,29 @@ pub struct WebSocketConfig {
     pub max_message_size: String,
 }
 
+impl WebSocketConfig {
+    /// `max_message_size` in bytes. Takes a plain number or one followed by
+    /// `B`, `KB`, `MB` or `GB` (powers of 1024).
+    pub fn max_message_bytes(&self) -> Result<usize, MtwError> {
+        let text = self.max_message_size.trim();
+        let split = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (number, unit) = text.split_at(split);
+        let scale = match unit.trim().to_ascii_uppercase().as_str() {
+            "" | "B" => Some(1),
+            "KB" => Some(1024),
+            "MB" => Some(1024 * 1024),
+            "GB" => Some(1024 * 1024 * 1024),
+            _ => None,
+        };
+        scale
+            .and_then(|scale: usize| number.parse::<usize>().ok()?.checked_mul(scale))
+            .filter(|&bytes| bytes > 0)
+            .ok_or_else(|| MtwError::Config(format!("invalid max_message_size '{text}'")))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpConfig {
     #[serde(default)]
@@ -441,6 +464,24 @@ mod tests {
         assert_eq!(config.server.port, 7741);
         assert_eq!(config.transport.default, "websocket");
         assert_eq!(config.transport.websocket.path, "/ws");
+    }
+
+    #[test]
+    fn max_message_size_is_read_in_bytes() {
+        let bytes = |size: &str| {
+            WebSocketConfig {
+                max_message_size: size.into(),
+                ..Default::default()
+            }
+            .max_message_bytes()
+        };
+        assert_eq!(bytes("10MB").unwrap(), 10 * 1024 * 1024);
+        assert_eq!(bytes(" 512 kb ").unwrap(), 512 * 1024);
+        assert_eq!(bytes("1048576").unwrap(), 1_048_576);
+        for bad in ["", "0", "MB", "ten", "-1MB", "10 apples", "99999999999GB"] {
+            assert!(bytes(bad).is_err(), "'{bad}' should be refused");
+        }
+        assert!(WebSocketConfig::default().max_message_bytes().is_ok());
     }
 
     #[test]

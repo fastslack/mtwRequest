@@ -18,7 +18,7 @@ default = "websocket"
 [transport.websocket]
 path = "/ws"
 ping_interval = 30
-max_message_size = 1048576
+max_message_size = "1MB"
 
 [codec]
 default = "json"
