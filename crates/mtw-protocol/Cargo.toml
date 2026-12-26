@@ -19,3 +19,8 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 bytes = { workspace = true }
 base64 = "0.23"
+
+[dev-dependencies]
+# Turned on across the real binaries by other crates; the hostile input test
+# needs it to see what they see.
+serde_json = { workspace = true, features = ["raw_value"] }

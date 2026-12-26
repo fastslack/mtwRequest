@@ -39,12 +39,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 
 use dashmap::DashMap;
 use mtw_core::MtwError;
 use mtw_ipc::{IpcListener, IpcStream};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 use crate::events::BridgeEventBus;
 use crate::protocol::{read_frame_length, BridgeEventFrame, BridgeRequest, BridgeResponse};
@@ -61,7 +63,8 @@ pub type BridgeToolHandler = Arc<
 /// incoming tool requests to registered handlers.
 ///
 /// Each accepted connection is handled in its own tokio task, supporting
-/// persistent (keep-alive) connections with multiple sequential requests.
+/// persistent (keep-alive) connections. Calls on one connection run side by
+/// side, each answered under its own id as it ends; see [`MAX_IN_FLIGHT`].
 pub struct BridgeServer {
     socket_path: String,
     tools: Arc<DashMap<String, BridgeToolHandler>>,
@@ -208,6 +211,10 @@ impl BridgeServer {
     }
 }
 
+/// Calls one connection may have running at once. Past it the server stops
+/// reading that connection until one of them ends.
+const MAX_IN_FLIGHT: usize = 256;
+
 /// Outbound frame multiplexed onto a single connection's writer task —
 /// either a response to a request or a server-pushed event.
 enum OutFrame {
@@ -295,6 +302,8 @@ async fn handle_connection(
         }
     });
 
+    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+
     // Reader loop — request → response.
     loop {
         let mut len_buf = [0u8; 4];
@@ -346,39 +355,64 @@ async fn handle_connection(
         let req_id = request.id.clone();
         let tool_name = request.tool.clone();
 
-        let response = if let Some(handler) = tools.get(&tool_name) {
-            let handler = handler.value().clone();
-            match handler(request.args).await {
-                Ok(result) => BridgeResponse {
-                    id: req_id,
-                    result: Some(result),
-                    error: None,
-                },
-                Err(e) => BridgeResponse {
-                    id: req_id,
-                    result: None,
-                    error: Some(format!("{}", e)),
-                },
+        let handler = tools.get(&tool_name).map(|h| h.value().clone());
+        let Some(handler) = handler else {
+            let error = Err(format!("tool not found: {}", tool_name));
+            if out_tx.send(respond(req_id, error)).is_err() {
+                break;
             }
-        } else {
-            BridgeResponse {
-                id: req_id,
-                result: None,
-                error: Some(format!("tool not found: {}", tool_name)),
-            }
+            continue;
         };
 
-        if out_tx.send(OutFrame::Response(response)).is_err() {
-            tracing::debug!("bridge server: writer closed, ending reader");
+        let Ok(permit) = Arc::clone(&in_flight).acquire_owned().await else {
             break;
+        };
+
+        // Run the call here until it first has to wait. One that answers
+        // right away keeps its place in line (a position added is there for
+        // the check sent after it); one that waits, such as an LLM call,
+        // moves to its own task so it does not hold up the rest.
+        let mut call = handler(request.args);
+        let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+        if let Poll::Ready(result) = first {
+            let result = result.map_err(|e| e.to_string());
+            if out_tx.send(respond(req_id, result)).is_err() {
+                tracing::debug!("bridge server: writer closed, ending reader");
+                break;
+            }
+            continue;
         }
+
+        let reply = out_tx.clone();
+        tokio::spawn(async move {
+            // Its own task, so a panic comes back as an error to answer with.
+            let result = match tokio::spawn(call).await {
+                Ok(result) => result.map_err(|e| e.to_string()),
+                Err(e) => {
+                    tracing::error!(error = %e, tool = %tool_name, "bridge server: tool failed");
+                    Err(format!("tool failed: {}", tool_name))
+                }
+            };
+            drop(permit);
+            let _ = reply.send(respond(req_id, result));
+        });
     }
 
-    // Closing the channel triggers writer/pump tear-down.
-    drop(out_tx);
-    let _ = writer_task.await;
+    // The pump holds a sender too: stop it first, or the writer never ends.
+    // Calls still running finish, and the writer goes with the last of them.
     pump_task.abort();
     let _ = pump_task.await;
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
+/// The frame that answers call `id`.
+fn respond(id: String, result: Result<Value, String>) -> OutFrame {
+    let (result, error) = match result {
+        Ok(value) => (Some(value), None),
+        Err(message) => (None, Some(message)),
+    };
+    OutFrame::Response(BridgeResponse { id, result, error })
 }
 
 #[cfg(test)]
@@ -657,5 +691,174 @@ mod tests {
         server.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
         drop(_dir);
+    }
+
+    async fn write_request(stream: &mut IpcStream, req: &BridgeRequest) {
+        stream.write_all(&req.encode().unwrap()).await.unwrap();
+    }
+
+    async fn read_response(stream: &mut IpcStream) -> BridgeResponse {
+        let read = async {
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let mut payload = vec![0u8; read_frame_length(&len_buf)];
+            stream.read_exact(&mut payload).await.unwrap();
+            rmp_serde::from_slice(&payload).unwrap()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("timeout reading a response")
+    }
+
+    /// A slow call must not hold up the ones sent after it on the socket.
+    #[tokio::test]
+    async fn slow_calls_run_side_by_side() {
+        let (_dir, socket_path) = temp_socket();
+        let server = BridgeServer::new(&socket_path);
+        // Eight callers have to be inside at once for any of them to leave.
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        server.register_tool(
+            "meet",
+            Arc::new(move |args| {
+                let barrier = barrier.clone();
+                Box::pin(async move {
+                    barrier.wait().await;
+                    Ok(args)
+                })
+            }),
+        );
+        server.register_tool("quick", Arc::new(|args| Box::pin(async move { Ok(args) })));
+        let _handle = server.start().await.unwrap();
+        let mut client = mtw_ipc::connect(&socket_path).await.unwrap();
+
+        let mut waiting = std::collections::HashMap::new();
+        for i in 0..7u64 {
+            let req = BridgeRequest::new("meet", serde_json::json!({ "i": i }));
+            waiting.insert(req.id.clone(), i);
+            write_request(&mut client, &req).await;
+        }
+        let quick = BridgeRequest::new("quick", serde_json::json!({}));
+        write_request(&mut client, &quick).await;
+        assert_eq!(read_response(&mut client).await.id, quick.id);
+
+        let last = BridgeRequest::new("meet", serde_json::json!({ "i": 7 }));
+        waiting.insert(last.id.clone(), 7);
+        write_request(&mut client, &last).await;
+        for _ in 0..8 {
+            let resp = read_response(&mut client).await;
+            let i = waiting.remove(&resp.id).expect("one answer per call");
+            assert_eq!(resp.result.unwrap()["i"], i);
+        }
+    }
+
+    /// Tools that answer without waiting still run in the order they came.
+    #[tokio::test]
+    async fn immediate_calls_keep_their_order() {
+        let (_dir, socket_path) = temp_socket();
+        let server = BridgeServer::new(&socket_path);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        server.register_tool(
+            "note",
+            Arc::new(move |args| {
+                let log = log.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(args["i"].as_u64().unwrap());
+                    Ok(args)
+                })
+            }),
+        );
+        let _handle = server.start().await.unwrap();
+        let mut client = mtw_ipc::connect(&socket_path).await.unwrap();
+        for i in 0..200u64 {
+            let req = BridgeRequest::new("note", serde_json::json!({ "i": i }));
+            write_request(&mut client, &req).await;
+        }
+        for i in 0..200u64 {
+            assert_eq!(read_response(&mut client).await.result.unwrap()["i"], i);
+        }
+        assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<u64>>());
+    }
+
+    /// No more than `MAX_IN_FLIGHT` calls of one connection run at a time,
+    /// and the ones over the limit are answered, not dropped.
+    #[tokio::test]
+    async fn calls_in_flight_are_capped() {
+        use std::sync::atomic::AtomicUsize;
+        let (_dir, socket_path) = temp_socket();
+        let server = BridgeServer::new(&socket_path);
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (n, m) = (now.clone(), most.clone());
+        server.register_tool(
+            "slow",
+            Arc::new(move |args| {
+                let (n, m) = (n.clone(), m.clone());
+                Box::pin(async move {
+                    m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    n.fetch_sub(1, Ordering::SeqCst);
+                    Ok(args)
+                })
+            }),
+        );
+        let _handle = server.start().await.unwrap();
+        let mut client = mtw_ipc::connect(&socket_path).await.unwrap();
+        let total = MAX_IN_FLIGHT + 50;
+        for _ in 0..total {
+            write_request(&mut client, &BridgeRequest::new("slow", Value::Null)).await;
+        }
+        for _ in 0..total {
+            assert!(!read_response(&mut client).await.is_error());
+        }
+        assert_eq!(most.load(Ordering::SeqCst), MAX_IN_FLIGHT);
+    }
+
+    /// A tool that panics fails its own call and nothing else.
+    #[tokio::test]
+    async fn a_panicking_call_gets_an_error() {
+        let (_dir, socket_path) = temp_socket();
+        let server = BridgeServer::new(&socket_path);
+        server.register_tool(
+            "boom",
+            Arc::new(|_| {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    panic!("on purpose")
+                })
+            }),
+        );
+        server.register_tool("quick", Arc::new(|args| Box::pin(async move { Ok(args) })));
+        let _handle = server.start().await.unwrap();
+        let mut client = mtw_ipc::connect(&socket_path).await.unwrap();
+        write_request(&mut client, &BridgeRequest::new("boom", Value::Null)).await;
+        assert!(read_response(&mut client).await.is_error());
+        let quick = BridgeRequest::new("quick", serde_json::json!({}));
+        write_request(&mut client, &quick).await;
+        assert_eq!(read_response(&mut client).await.id, quick.id);
+    }
+
+    /// A client that leaves takes its event subscription with it.
+    #[tokio::test]
+    async fn a_closed_connection_is_released() {
+        let (_dir, socket_path) = temp_socket();
+        let server = BridgeServer::new(&socket_path);
+        let bus = server.event_bus();
+        let _handle = server.start().await.unwrap();
+        let wait_for = |n: usize| {
+            let bus = bus.clone();
+            async move {
+                for _ in 0..100 {
+                    if bus.subscriber_count() == n {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                false
+            }
+        };
+        let client = mtw_ipc::connect(&socket_path).await.unwrap();
+        assert!(wait_for(1).await, "the connection should subscribe");
+        drop(client);
+        assert!(wait_for(0).await, "the connection should be gone");
     }
 }
