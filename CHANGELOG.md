@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mtw-mesh`, a separate program that connects two instances without telling
+  either one where the other is. All traffic goes through a relay, sealed end
+  to end: the relay sees addresses and who talks to whom, never what is said.
+  The list of messages is closed, there is one key per relationship, and a
+  stranger gets no answer. Nothing uses it yet, and it is not part of the
+  release archives.
+- `mtw-mesh-relay`, the relay for it. It lets in only the ids it is given and
+  writes nothing down.
+
 ## [0.7.0] - 2026-12-26
 
 ### Performance

@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["crates/mtw-mesh-relay"]
 resolver = "2"
 members = [
     "crates/mtw-protocol",
@@ -24,6 +25,7 @@ members = [
     "crates/mtw-security",
     "crates/mtw-federation",
     "crates/mtw-identity",
+    "crates/mtw-mesh",
     "crates/mtw-social",
     "crates/mtw-trading",
     "crates/mtw-graph",
