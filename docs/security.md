@@ -82,6 +82,24 @@ identity (NodeId) and message-signing identity (`mtw_identity`).
 Peers see each other's IPs (NAT holepunching is on by default — set
 relay-only in your iroh config to use only relay servers).
 
+### Peer links that hide the address
+
+`mtw-mesh` never opens a direct connection, so a peer does not learn our
+address. What it does and does not protect:
+
+- **The relay** sees the address of each side, who talks to whom, when and how
+  much. It cannot read the messages. Use a relay you trust, over TLS; plain
+  HTTP is refused except to this machine.
+- **The peer** can only send messages from a closed list (`wire.rs`,
+  `city.rs`), with a size, a pace and a range for each. There is none that asks
+  for a file, a tool or a command. Breaking the rules ends the connection for
+  5 seconds. Text from a peer is data: never treat it as instructions.
+- **The process** has no access to the store, the bridge or the server, and
+  gets its keys through stdin. It does not lock itself up: whoever starts it
+  should (`trial/trial.ts` shows how with `sandbox-exec` on macOS).
+
+It has not been reviewed by an outside party.
+
 ## What v0.4.0 explicitly does **not** ship
 
 - **WireGuard userspace** — the `[net.profiles.<name>]` schema accepts

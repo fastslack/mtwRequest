@@ -252,6 +252,8 @@ mtwRequest is organized as a Rust workspace with 26 crates:
 |-------|-------------|
 | [`mtw-bridge`](crates/mtw-bridge) | Unix socket bridge (client + server), MessagePack RPC |
 | [`mtw-federation`](crates/mtw-federation) | Peer-to-peer sync, changelog, conflict resolution, peer discovery |
+| [`mtw-mesh`](crates/mtw-mesh) | Relay-only peer links that hide where each side is; runs as its own process |
+| [`mtw-mesh-relay`](crates/mtw-mesh-relay) | Invitation-only relay for `mtw-mesh`, built on its own |
 | [`mtw-http`](crates/mtw-http) | HTTP client with 16-stage response pipeline |
 | [`mtw-integrations`](crates/mtw-integrations) | 20 APIs, 10 AI models, OAuth2, RSS |
 
