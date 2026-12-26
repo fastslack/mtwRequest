@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+### Performance
+
+Measured against 0.6.1 on an Apple Silicon Mac; the last two in a Linux
+container. A single request takes the same time as before (0.05 ms).
+
+| | 0.6.1 | 0.7.0 |
+|---|---|---|
+| 8 `llm.complete` calls of 1 s sent together | 8 s | 1 s |
+| Ping from another client during 400 heavy queries | 5.9 s | under 1 ms |
+| Memory after 300 MB published to a client that never reads | 392 MB | 107 MB |
+| Delivery with a 24 ms round trip, p99 | 87 ms | 26 ms |
+| CPU with no file descriptors left | 101 % | about 0 |
+
 ### Added
 
 - `llm.complete` takes `cache_system: true` to mark the system prompt for
