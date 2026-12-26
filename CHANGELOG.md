@@ -16,8 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OpenAI-compatible endpoints cache on their own and ignore it. Callers that
   leave it out get the request they got before.
 
+### Changed
+
+- Calls on one bridge connection run side by side (up to 256) instead of one
+  at a time. A caller that keeps a single socket, as Kernl does, had every
+  `llm.complete` wait for the ones before it. Calls that answer without
+  waiting still run in the order they arrive. Answers may come back in a
+  different order from the requests: match them by `id`.
+
 ### Fixed
 
+- `serde_json` 1.0.157: a message with deeply nested JSON could overflow the
+  stack and stop the broker (RUSTSEC-2026-0650).
+- A bridge tool that panics after it starts waiting answers its call with an
+  error instead of closing the connection.
+- A closed bridge connection is released. It used to stay half open, still
+  subscribed to events, until the next event was sent.
 - The Docker image builds again from a clean checkout. The builder was still
   on `rust:1.88` while the workspace needs 1.94, it now stays on bookworm like
   the runtime stage (a trixie-built binary asked for `GLIBC_2.38`), and the
