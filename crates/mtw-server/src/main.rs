@@ -126,8 +126,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     // ── WebSocket Transport ─────────────────────────────────
-    let mut transport =
-        WebSocketTransport::new(ws_path, ping_interval).with_auth(broker_auth_from_env()?);
+    let mut transport = WebSocketTransport::new(ws_path, ping_interval)
+        .with_max_connections(config.server.max_connections)
+        .with_max_message_size(config.transport.websocket.max_message_bytes()?)
+        .with_auth(broker_auth_from_env()?);
     let mut event_rx = transport
         .take_event_receiver()
         .expect("event receiver already taken");

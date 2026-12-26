@@ -12,15 +12,16 @@ use mtw_protocol::{
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::auth::{extract_token, AuthDecision, MtwHandshakeAuth};
@@ -63,16 +64,106 @@ fn envelope_text_utf8(envelope: &SharedEnvelope) -> Utf8Bytes {
     unsafe { Utf8Bytes::from_bytes_unchecked(envelope.text_bytes()) }
 }
 
-type WsSender = mpsc::UnboundedSender<WsMessage>;
+/// Bytes that may wait for one client before it is disconnected.
+const SEND_QUEUE_LIMIT: usize = 64 * 1024 * 1024;
+/// Largest message a client may send.
+const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+/// Pause after a failed accept. Out of file descriptors, the next one fails
+/// at once too, and without a pause the loop takes a whole core.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// Ping intervals a client may go without a sign of life.
+const IDLE_PINGS: u32 = 3;
+
+/// Messages waiting to be written to one connection.
+///
+/// Sending never waits, so a client that stops reading would make the queue
+/// grow for ever. Past `limit` the message is refused and the connection is
+/// told to close. The check is on what is already waiting: one message larger
+/// than the limit still goes to a client that keeps up.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::UnboundedSender<WsMessage>,
+    queue: Arc<QueueState>,
+}
+
+struct QueueState {
+    bytes: AtomicUsize,
+    limit: usize,
+    /// Wakes the connection's loop to close it.
+    full: Notify,
+}
+
+/// What a queued message costs besides its content.
+fn queued_size(msg: &WsMessage) -> usize {
+    std::mem::size_of::<WsMessage>() + msg.len()
+}
+
+impl Outbox {
+    fn new(limit: usize) -> (Self, mpsc::UnboundedReceiver<WsMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = Arc::new(QueueState {
+            bytes: AtomicUsize::new(0),
+            limit,
+            full: Notify::new(),
+        });
+        (Self { tx, queue }, rx)
+    }
+
+    /// Queue a message. `Err` means the connection is gone or on its way out.
+    fn send(&self, msg: WsMessage) -> Result<(), ()> {
+        if self.queue.bytes.load(Ordering::Relaxed) > self.queue.limit {
+            self.queue.full.notify_one();
+            return Err(());
+        }
+        self.queue
+            .bytes
+            .fetch_add(queued_size(&msg), Ordering::Relaxed);
+        self.tx.send(msg).map_err(|_| ())
+    }
+}
+
+/// When the peer last showed it was there: it sent something, or it took data
+/// that had been waiting for it. A write that goes through at once proves
+/// nothing, since the system buffers it for a dead peer too.
+struct LastSeen {
+    start: Instant,
+    millis: AtomicU64,
+}
+
+impl LastSeen {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            millis: AtomicU64::new(0),
+        }
+    }
+
+    fn mark(&self) {
+        let now = self.start.elapsed().as_millis() as u64;
+        self.millis.store(now, Ordering::Relaxed);
+    }
+
+    fn elapsed(&self) -> Duration {
+        let seen = Duration::from_millis(self.millis.load(Ordering::Relaxed));
+        self.start.elapsed().saturating_sub(seen)
+    }
+}
 
 /// WebSocket transport implementation
 pub struct WebSocketTransport {
     /// Path to listen on (e.g., "/ws")
     path: String,
-    /// Ping interval in seconds
+    /// Ping interval in seconds (0 sends no pings and drops nobody for
+    /// being silent)
     ping_interval: u64,
+    /// Bytes that may wait for one client before it is disconnected
+    send_queue_limit: usize,
+    /// Largest message a client may send
+    max_message_size: usize,
+    /// Connections open at once, the ones still in their handshake included
+    slots: Arc<Semaphore>,
     /// Active connections: conn_id -> sender
-    connections: Arc<DashMap<ConnId, WsSender>>,
+    connections: Arc<DashMap<ConnId, Outbox>>,
     /// Connections using the MTW binary frame protocol (vs JSON text).
     /// Mutually exclusive with `msgpack_connections`.
     binary_connections: Arc<DashMap<ConnId, ()>>,
@@ -98,6 +189,9 @@ impl WebSocketTransport {
         Self {
             path: path.into(),
             ping_interval,
+            send_queue_limit: SEND_QUEUE_LIMIT,
+            max_message_size: MAX_MESSAGE_SIZE,
+            slots: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             connections: Arc::new(DashMap::new()),
             binary_connections: Arc::new(DashMap::new()),
             msgpack_connections: Arc::new(DashMap::new()),
@@ -114,6 +208,27 @@ impl WebSocketTransport {
     /// and the socket is closed.
     pub fn with_auth(mut self, auth: Arc<dyn MtwHandshakeAuth>) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    /// Bytes that may wait for one client (64 MiB by default). A client that
+    /// falls further behind is disconnected.
+    pub fn with_send_queue_limit(mut self, bytes: usize) -> Self {
+        self.send_queue_limit = bytes;
+        self
+    }
+
+    /// Largest message a client may send (10 MiB by default). A larger one
+    /// closes its connection.
+    pub fn with_max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
+        self
+    }
+
+    /// Connections open at once (no limit by default). Past it new ones get
+    /// a plain HTTP 503.
+    pub fn with_max_connections(mut self, max: usize) -> Self {
+        self.slots = Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)));
         self
     }
 
@@ -170,12 +285,14 @@ impl WebSocketTransport {
     async fn handle_connection(
         stream: TcpStream,
         addr: SocketAddr,
-        connections: Arc<DashMap<ConnId, WsSender>>,
+        connections: Arc<DashMap<ConnId, Outbox>>,
         binary_connections: Arc<DashMap<ConnId, ()>>,
         msgpack_connections: Arc<DashMap<ConnId, ()>>,
         event_tx: mpsc::UnboundedSender<TransportEvent>,
         codec: Arc<dyn MtwCodec>,
         ping_interval: u64,
+        send_queue_limit: usize,
+        max_message_size: usize,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
         auth: Option<Arc<dyn MtwHandshakeAuth>>,
     ) {
@@ -187,6 +304,8 @@ impl WebSocketTransport {
             },
             None => (PrefixedStream::new(Vec::new(), stream), None, None),
         };
+
+        let last_seen = stream.last_seen.clone();
 
         // Shared flag the subprotocol callback toggles on if the client
         // advertised `Sec-WebSocket-Protocol: mtw.msgpack.v1`. After the
@@ -219,10 +338,19 @@ impl WebSocketTransport {
                 Ok(resp)
             };
 
-        let ws_stream = match tokio_tungstenite::accept_hdr_async(stream, callback).await {
-            Ok(ws) => ws,
-            Err(e) => {
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(max_message_size))
+            .max_frame_size(Some(max_message_size));
+        let upgrade =
+            tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(limits));
+        let ws_stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, upgrade).await {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(e)) => {
                 tracing::error!(addr = %addr, error = %e, "websocket handshake failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(addr = %addr, "websocket handshake timed out");
                 return;
             }
         };
@@ -233,8 +361,8 @@ impl WebSocketTransport {
         let (mut ws_sink, mut ws_stream_rx) = ws_stream.split();
 
         // Create a channel to send messages to this connection
-        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel::<WsMessage>();
-        connections.insert(conn_id.clone(), conn_tx);
+        let (outbox, mut conn_rx) = Outbox::new(send_queue_limit);
+        connections.insert(conn_id.clone(), outbox.clone());
         if negotiated_msgpack {
             msgpack_connections.insert(conn_id.clone(), ());
         }
@@ -283,18 +411,23 @@ impl WebSocketTransport {
         // else already queued with non-blocking `try_recv` (capped by
         // `MAX_BATCH`), then flush once.
         const MAX_BATCH: usize = 256;
+        let queue = outbox.queue.clone();
         let write_handle = tokio::spawn(async move {
             while let Some(first) = conn_rx.recv().await {
+                let size = queued_size(&first);
                 if ws_sink.feed(first).await.is_err() {
                     break;
                 }
+                queue.bytes.fetch_sub(size, Ordering::Relaxed);
                 let mut batched = 1usize;
                 while batched < MAX_BATCH {
                     match conn_rx.try_recv() {
                         Ok(msg) => {
+                            let size = queued_size(&msg);
                             if ws_sink.feed(msg).await.is_err() {
                                 break;
                             }
+                            queue.bytes.fetch_sub(size, Ordering::Relaxed);
                             batched += 1;
                         }
                         Err(_) => break,
@@ -307,23 +440,10 @@ impl WebSocketTransport {
             let _ = ws_sink.close().await;
         });
 
-        // Ping timer
-        let connections_ping = connections.clone();
-        let conn_id_ping = conn_id.clone();
-        let ping_handle = tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(tokio::time::Duration::from_secs(ping_interval));
-            loop {
-                interval.tick().await;
-                if let Some(sender) = connections_ping.get(&conn_id_ping) {
-                    if sender.send(WsMessage::Ping(vec![].into())).is_err() {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        });
+        // `interval` refuses a zero period; with pings off it never ticks.
+        let mut pings = tokio::time::interval(Duration::from_secs(ping_interval.max(1)));
+        pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let idle_limit = Duration::from_secs(ping_interval) * IDLE_PINGS;
 
         // Read loop
         let disconnect_reason = loop {
@@ -420,6 +540,15 @@ impl WebSocketTransport {
                         _ => {}
                     }
                 }
+                _ = pings.tick(), if ping_interval > 0 => {
+                    if last_seen.elapsed() >= idle_limit {
+                        break DisconnectReason::Timeout;
+                    }
+                    let _ = outbox.send(WsMessage::Ping(Bytes::new()));
+                }
+                _ = outbox.queue.full.notified() => {
+                    break DisconnectReason::Kicked("send queue full".into());
+                }
                 _ = shutdown_rx.recv() => {
                     break DisconnectReason::ServerShutdown;
                 }
@@ -427,7 +556,6 @@ impl WebSocketTransport {
         };
 
         // Cleanup
-        ping_handle.abort();
         write_handle.abort();
         connections.remove(&conn_id);
         binary_connections.remove(&conn_id);
@@ -455,6 +583,9 @@ impl WebSocketTransport {
         let event_tx = self.event_tx.clone();
         let codec = self.codec.clone();
         let ping_interval = self.ping_interval;
+        let send_queue_limit = self.send_queue_limit;
+        let max_message_size = self.max_message_size;
+        let slots = self.slots.clone();
 
         let auth = self.auth.clone();
         let local = listener
@@ -473,9 +604,20 @@ impl WebSocketTransport {
             loop {
                 let shutdown_rx = shutdown_tx.subscribe();
                 match listener.accept().await {
-                    Ok((stream, addr)) => {
+                    Ok((mut stream, addr)) => {
                         tracing::debug!(addr = %addr, "new connection");
-                        tokio::spawn(Self::handle_connection(
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            tracing::warn!(addr = %addr, "connection refused: limit reached");
+                            tokio::spawn(async move {
+                                let answer = reject(&mut stream, "503 Service Unavailable");
+                                let _ = tokio::time::timeout(ACCEPT_RETRY, answer).await;
+                            });
+                            continue;
+                        };
+                        // Messages are small and each flush already carries
+                        // all there is to send: do not wait to fill a packet.
+                        let _ = stream.set_nodelay(true);
+                        let connection = Self::handle_connection(
                             stream,
                             addr,
                             connections.clone(),
@@ -484,12 +626,19 @@ impl WebSocketTransport {
                             event_tx.clone(),
                             codec.clone(),
                             ping_interval,
+                            send_queue_limit,
+                            max_message_size,
                             shutdown_rx,
                             auth.clone(),
-                        ));
+                        );
+                        tokio::spawn(async move {
+                            connection.await;
+                            drop(slot);
+                        });
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "failed to accept connection");
+                        tokio::time::sleep(ACCEPT_RETRY).await;
                     }
                 }
             }
@@ -692,11 +841,15 @@ async fn reject(stream: &mut TcpStream, status_line: &str) {
 }
 
 /// A stream that first yields bytes already read from `inner` (the
-/// request head consumed by the auth check), then reads from `inner`.
+/// request head consumed by the auth check), then reads from `inner`. It
+/// also keeps track of when the peer last showed it was there.
 pub(crate) struct PrefixedStream<S> {
     prefix: Vec<u8>,
     pos: usize,
     inner: S,
+    last_seen: Arc<LastSeen>,
+    /// A write is waiting for the peer to make room.
+    blocked: bool,
 }
 
 impl<S> PrefixedStream<S> {
@@ -705,6 +858,19 @@ impl<S> PrefixedStream<S> {
             prefix,
             pos: 0,
             inner,
+            last_seen: Arc::new(LastSeen::new()),
+            blocked: false,
+        }
+    }
+
+    fn note_write(&mut self, result: &Poll<std::io::Result<usize>>) {
+        match result {
+            Poll::Pending => self.blocked = true,
+            Poll::Ready(Ok(_)) if self.blocked => {
+                self.blocked = false;
+                self.last_seen.mark();
+            }
+            Poll::Ready(_) => {}
         }
     }
 }
@@ -726,7 +892,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             }
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.last_seen.mark();
+        }
+        result
     }
 }
 
@@ -736,7 +907,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.note_write(&result);
+        result
     }
 
     fn poll_write_vectored(
@@ -744,7 +917,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.note_write(&result);
+        result
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -778,7 +953,7 @@ enum WireFormat {
 }
 
 struct WsConnTarget {
-    sender: mpsc::UnboundedSender<WsMessage>,
+    sender: Outbox,
     format: WireFormat,
 }
 
@@ -1114,5 +1289,171 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 101);
         drop(t);
+    }
+
+    // ── Clients that stop reading or go silent ──────────────
+
+    /// A transport anyone may connect to, its address and its events.
+    async fn open_broker(
+        transport: WebSocketTransport,
+    ) -> (
+        Arc<WebSocketTransport>,
+        SocketAddr,
+        mpsc::UnboundedReceiver<TransportEvent>,
+    ) {
+        let mut t = transport;
+        let events = t.take_event_receiver().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        t.serve(listener).await.unwrap();
+        (Arc::new(t), addr, events)
+    }
+
+    async fn next_disconnect(
+        events: &mut mpsc::UnboundedReceiver<TransportEvent>,
+        within: Duration,
+    ) -> Option<DisconnectReason> {
+        tokio::time::timeout(within, async {
+            loop {
+                if let TransportEvent::Disconnected(_, reason) = events.recv().await? {
+                    return Some(reason);
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_dropped_at_the_limit() {
+        let (t, addr, mut events) =
+            open_broker(WebSocketTransport::new("/ws", 30).with_send_queue_limit(1024 * 1024))
+                .await;
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let id = connected_meta(&mut events).await.conn_id;
+        let chunk = "x".repeat(100_000);
+        let mut refused = false;
+        for _ in 0..500 {
+            refused |= t.send(&id, MtwMessage::event(chunk.clone())).await.is_err();
+            tokio::task::yield_now().await;
+        }
+        assert!(refused, "nothing was refused after 50 MB");
+        let reason = next_disconnect(&mut events, Duration::from_secs(5)).await;
+        assert!(matches!(reason, Some(DisconnectReason::Kicked(_))));
+        assert!(!t.has_connection(&id));
+        drop(ws);
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_limit_reaches_a_client_that_reads() {
+        let (t, addr, mut events) =
+            open_broker(WebSocketTransport::new("/ws", 30).with_send_queue_limit(1024)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let id = connected_meta(&mut events).await.conn_id;
+        let big = "x".repeat(1_000_000);
+        for _ in 0..3 {
+            t.send(&id, MtwMessage::event(big.clone())).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    if msg.len() > big.len() {
+                        return;
+                    }
+                }
+            });
+            got.await.expect("the message should arrive");
+        }
+        assert!(t.has_connection(&id));
+    }
+
+    #[tokio::test]
+    async fn a_silent_client_is_dropped_and_one_that_answers_pings_stays() {
+        let (t, addr, mut events) = open_broker(WebSocketTransport::new("/ws", 1)).await;
+        let url = format!("ws://{addr}/ws");
+        // Reading is what answers pings: this one never does.
+        let (_silent, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let silent = connected_meta(&mut events).await.conn_id;
+        let (mut quiet, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let quiet_id = connected_meta(&mut events).await.conn_id;
+        tokio::spawn(async move { while let Some(Ok(_)) = quiet.next().await {} });
+
+        let reason = next_disconnect(&mut events, Duration::from_secs(6)).await;
+        assert!(matches!(reason, Some(DisconnectReason::Timeout)));
+        assert!(!t.has_connection(&silent));
+        assert!(next_disconnect(&mut events, Duration::from_secs(3))
+            .await
+            .is_none());
+        assert!(t.has_connection(&quiet_id));
+    }
+
+    /// On a slow line the ping waits behind the data. Taking the data is
+    /// enough to stay connected.
+    #[tokio::test]
+    async fn a_slow_download_is_not_taken_for_a_dead_client() {
+        let (t, addr, mut events) = open_broker(WebSocketTransport::new("/ws", 1)).await;
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let id = connected_meta(&mut events).await.conn_id;
+        const SIZE: usize = 24_000_000;
+        t.send(&id, MtwMessage::event("x".repeat(SIZE)))
+            .await
+            .unwrap();
+        // About 5 seconds, with 3 allowed, and not one byte sent back.
+        let mut buf = vec![0u8; 100_000];
+        let mut got = 0;
+        while got < SIZE {
+            raw.read_exact(&mut buf)
+                .await
+                .expect("cut off mid-download");
+            got += buf.len();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t.has_connection(&id));
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_size_limit_closes_its_connection() {
+        let (t, addr, mut events) =
+            open_broker(WebSocketTransport::new("/ws", 30).with_max_message_size(100_000)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        let id = connected_meta(&mut events).await.conn_id;
+        let event = |n: usize| {
+            WsMessage::text(serde_json::to_string(&MtwMessage::event("x".repeat(n))).unwrap())
+        };
+        ws.send(event(90_000)).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+        assert!(matches!(got, Ok(Some(TransportEvent::Message(..)))));
+        let _ = ws.send(event(200_000)).await;
+        let reason = next_disconnect(&mut events, Duration::from_secs(2)).await;
+        assert!(matches!(reason, Some(DisconnectReason::Error(_))));
+        assert!(!t.has_connection(&id));
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_limit_are_refused_until_one_leaves() {
+        let (_t, addr, mut events) =
+            open_broker(WebSocketTransport::new("/ws", 30).with_max_connections(2)).await;
+        let url = format!("ws://{addr}/ws");
+        let (first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (_second, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+        drop(first);
+        next_disconnect(&mut events, Duration::from_secs(2))
+            .await
+            .expect("the first should leave");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio_tungstenite::connect_async(&url).await.is_ok());
     }
 }
