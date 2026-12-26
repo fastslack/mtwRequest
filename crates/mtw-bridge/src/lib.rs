@@ -19,6 +19,7 @@
 
 pub mod events;
 pub mod protocol;
+pub mod reconnect;
 pub mod server;
 pub mod unix;
 
@@ -76,10 +77,16 @@ impl BridgeConfig {
     }
 }
 
-/// Create a bridge from config
+/// Create a bridge from config.
+///
+/// The other side may not be up yet: the bridge connects again whenever a
+/// call finds it disconnected.
 pub async fn from_config(config: &BridgeConfig) -> Result<Box<dyn MtwBridge>, MtwError> {
     if let Some(socket_path) = &config.socket {
-        let bridge = unix::UnixBridge::connect(socket_path, config.timeout_ms).await?;
+        let bridge = reconnect::ReconnectingBridge::new(socket_path, config.timeout_ms);
+        if let Err(e) = bridge.connect().await {
+            tracing::warn!(error = %e, "bridge not available yet; it connects on the next call");
+        }
         return Ok(Box::new(bridge));
     }
 

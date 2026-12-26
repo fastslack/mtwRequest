@@ -95,9 +95,15 @@ impl UnixBridge {
         }
     }
 
+    /// Whether the connection is gone. A closed bridge never comes back:
+    /// connect a new one, or use [`crate::reconnect::ReconnectingBridge`].
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Send a request and wait for the response with the same `id`.
     async fn request(&self, req: BridgeRequest) -> Result<BridgeResponse, MtwError> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return Err(MtwError::Transport("bridge connection closed".into()));
         }
 

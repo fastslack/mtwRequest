@@ -111,12 +111,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await
             {
-                Ok(br) => {
-                    tracing::info!("bridge connected");
-                    Some(Arc::from(br))
-                }
+                Ok(br) => Some(Arc::from(br)),
                 Err(e) => {
-                    tracing::warn!("bridge not available (will work without it): {}", e);
+                    tracing::warn!("bridge not configured (will work without it): {}", e);
                     None
                 }
             }

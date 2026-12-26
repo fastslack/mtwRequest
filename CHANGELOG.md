@@ -23,6 +23,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `llm.complete` wait for the ones before it. Calls that answer without
   waiting still run in the order they arrive. Answers may come back in a
   different order from the requests: match them by `id`.
+- A WebSocket client with more than 64 MiB waiting to be sent to it is
+  disconnected. Its queue used to grow until the broker ran out of memory.
+  `WebSocketTransport::with_send_queue_limit` sets another limit.
+- A WebSocket client that gives no sign of life for three `ping_interval`s is
+  disconnected. Anything it sends counts, and so does taking data that was
+  waiting for it, so a slow download is not cut. `ping_interval = 0` turns
+  pings and this check off.
+- `max_message_size` and `max_connections` are enforced. They were read and
+  ignored: a client could send up to 16 MiB in one frame, and connections had
+  no limit. A larger message closes its connection, and a connection past the
+  limit gets a 503. A `max_message_size` that cannot be read stops the start.
+- One connection may run 32 requests at once
+  (`MTW_MAX_INFLIGHT_PER_CONNECTION`) and have 1024 in line; past that it gets
+  a 429. The 256 shared slots stay (`MTW_MAX_INFLIGHT_REQUESTS`).
+- `mtw_bridge::from_config` no longer fails when the other side is not up: the
+  bridge connects on the next call.
 
 ### Fixed
 
@@ -30,6 +46,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack and stop the broker (RUSTSEC-2026-0650).
 - A bridge tool that panics after it starts waiting answers its call with an
   error instead of closing the connection.
+- Requests over the limit no longer stop the event loop. While they waited for
+  a slot, no other client got an answer, not even to a ping.
+- The bridge to the kernel connects again after the kernel restarts, or when
+  it starts after the broker. It used to stay closed until the broker
+  restarted.
+- Out of file descriptors on Linux, the broker no longer takes a whole core and
+  fills the log: it waits between attempts to accept.
+- WebSocket connections set `TCP_NODELAY`. Without it a message could wait a
+  network round trip for the one before it to be acknowledged.
+- `mtw new` writes a `max_message_size` the server can read.
+- A connection that never finishes its WebSocket upgrade is closed after 10
+  seconds.
 - A closed bridge connection is released. It used to stay half open, still
   subscribed to events, until the next event was sent.
 - The Docker image builds again from a clean checkout. The builder was still
