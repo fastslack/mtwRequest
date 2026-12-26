@@ -115,6 +115,16 @@ impl Outbox {
             self.queue.full.notify_one();
             return Err(());
         }
+        self.push(msg)
+    }
+
+    /// Queue a ping whatever is waiting: finding a large message on its way
+    /// out says nothing bad about the client.
+    fn ping(&self) {
+        let _ = self.push(WsMessage::Ping(Bytes::new()));
+    }
+
+    fn push(&self, msg: WsMessage) -> Result<(), ()> {
         self.queue
             .bytes
             .fetch_add(queued_size(&msg), Ordering::Relaxed);
@@ -544,7 +554,7 @@ impl WebSocketTransport {
                     if last_seen.elapsed() >= idle_limit {
                         break DisconnectReason::Timeout;
                     }
-                    let _ = outbox.send(WsMessage::Ping(Bytes::new()));
+                    outbox.ping();
                 }
                 _ = outbox.queue.full.notified() => {
                     break DisconnectReason::Kicked("send queue full".into());
@@ -1323,6 +1333,18 @@ mod tests {
         .await
         .ok()
         .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_ping_behind_a_large_message_does_not_close_the_connection() {
+        let (outbox, _rx) = Outbox::new(1024);
+        let closing = || tokio::time::timeout(Duration::ZERO, outbox.queue.full.notified());
+        outbox.send(WsMessage::text("x".repeat(5000))).unwrap();
+        outbox.ping();
+        assert!(closing().await.is_err());
+        // Another message does count.
+        assert!(outbox.send(WsMessage::text("y")).is_err());
+        assert!(closing().await.is_ok());
     }
 
     #[tokio::test]
